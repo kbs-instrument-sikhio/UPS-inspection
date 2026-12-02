@@ -1343,6 +1343,7 @@ async function loadVerify(){
     }
     verifyRowsCache = data.rows;
     renderVerifyList();
+    showLastReportStatus_();
   } catch (err) {
     container.innerHTML = '<div class="empty-state">เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่</div>';
   }
@@ -1351,40 +1352,84 @@ async function loadVerify(){
 // ปุ่ม "ส่งรายงานมาตรฐานประจำเดือนนี้ (Excel)" — สั่งให้ Code.gs รวบรวมผลตรวจของเดือนปัจจุบันที่
 // หัวหน้าชุดตรวจสอบ (ยืนยัน) แล้วเท่านั้น กรอกลงฟอร์มมาตรฐาน F-IN-007 (1 ไฟล์ หลายชีต แยกตาม UPS
 // แต่ละเครื่อง) แล้วส่งเป็นไฟล์ Excel แนบไปกับอีเมลที่ตั้งไว้ล่วงหน้าในโค้ด (REPORT_EMAIL_TO)
+function reportKey_(){ const n = new Date(); return { year: n.getFullYear(), month: n.getMonth() + 1 }; }
+function fmtTime_(ms){ return new Date(ms).toLocaleString('th-TH', { dateStyle: 'medium', timeStyle: 'short' }); }
+
+async function fetchReportStatus_(){
+  const k = reportKey_();
+  const url = new URL(CONFIG.webAppUrl);
+  url.searchParams.set('token', CONFIG.token);
+  url.searchParams.set('mode', 'reportStatus');
+  url.searchParams.set('year', k.year);
+  url.searchParams.set('month', k.month);
+  url.searchParams.set('_', Date.now());
+  const data = await fetch(url.toString(), { cache: 'no-store' }).then(r => r.json());
+  return data.status || null;
+}
+
+// เช็คสถานะทุก 10 วินาที จนกว่าจะส่งเสร็จ (รอสูงสุด 6 นาทีครึ่ง)
+async function waitForReport_(){
+  const deadline = Date.now() + 6.5 * 60 * 1000;
+  let st = null;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 10000));
+    try { st = await fetchReportStatus_(); } catch (e) { continue; }
+    if (!st || st.state !== 'running') return st;
+  }
+  return st;
+}
+
+function setReportStatus_(type, text){
+  const el = document.getElementById('reportStatusMsg');
+  el.className = 'status-msg' + (type ? ' ' + type : '');
+  el.textContent = text || '';
+}
+
 async function sendMonthlyReport(){
   if (!isConfigured()) return;
   const btn = document.getElementById('btnSendMonthlyReport');
-  const statusEl = document.getElementById('reportStatusMsg');
-  const setReportStatus = (type, text) => {
-    statusEl.className = 'status-msg' + (type ? ' ' + type : '');
-    statusEl.textContent = text || '';
-  };
-
   btn.disabled = true;
-  setReportStatus('loading', 'กำลังสร้างและส่งรายงาน... (อาจใช้เวลาสักครู่ถ้ามี UPS หลายเครื่อง)');
+  setReportStatus_('loading', 'กำลังสร้างและส่งรายงาน... ใช้เวลาประมาณ 1–3 นาที กรุณาอย่าปิดหน้านี้');
+  let data = null;
   try {
-    const now = new Date();
+    const k = reportKey_();
     const res = await fetch(CONFIG.webAppUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        token: CONFIG.token,
-        mode: 'sendMonthlyReport',
-        year: now.getFullYear(),
-        month: now.getMonth() + 1 // เดือนปัจจุบันเสมอ (getMonth() นับจาก 0 จึง +1)
-      })
+      body: JSON.stringify({ token: CONFIG.token, mode: 'sendMonthlyReport', year: k.year, month: k.month })
     });
-    const data = await res.json();
-    if (data.result === 'success') {
-      setReportStatus('ok', '✓ ส่งรายงานไปยังอีเมลเรียบร้อยแล้ว');
-    } else {
-      setReportStatus('err', 'ส่งรายงานไม่สำเร็จ: ' + (data.message || ''));
-    }
+    data = await res.json();
   } catch (err) {
-    setReportStatus('err', 'เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่');
+    data = null; // เชื่อมต่อหลุดกลางทาง ยังไม่รู้ผล ไปเช็คสถานะแทน
+  }
+  try {
+    if (data && data.result === 'success') {
+      setReportStatus_('ok', data.alreadySent
+        ? '✓ รายงานเดือนนี้ส่งไปแล้วเมื่อ ' + fmtTime_(data.sentAt)
+        : '✓ ส่งรายงานไปยังอีเมลเรียบร้อยแล้ว เมื่อ ' + fmtTime_(Date.now()));
+    } else if (data && data.result === 'error') {
+      setReportStatus_('err', 'ส่งรายงานไม่สำเร็จ: ' + (data.message || ''));
+    } else {
+      setReportStatus_('loading', 'ระบบกำลังส่งรายงานอยู่ จะแจ้งผลตรงนี้เมื่อส่งเสร็จ ไม่ต้องกดซ้ำ');
+      const st = await waitForReport_();
+      if (st && st.state === 'sent') setReportStatus_('ok', '✓ ส่งรายงานไปยังอีเมลเรียบร้อยแล้ว เมื่อ ' + fmtTime_(st.at));
+      else if (st && st.state === 'running') setReportStatus_('err', 'รอนานเกิน 6 นาทีแล้วยังไม่เสร็จ กรุณาเช็คอีเมล หรือกดส่งใหม่อีกครั้ง');
+      else setReportStatus_('err', 'ส่งรายงานไม่สำเร็จ กรุณากดส่งใหม่อีกครั้ง');
+    }
   } finally {
     btn.disabled = false;
   }
+}
+
+// ตอนเปิดแท็บ "ตรวจสอบ" ให้แสดงว่ารายงานเดือนนี้ส่งล่าสุดเมื่อไร
+async function showLastReportStatus_(){
+  const el = document.getElementById('reportStatusMsg');
+  if (el.classList.contains('loading')) return;
+  try {
+    const st = await fetchReportStatus_();
+    if (st && st.state === 'sent') setReportStatus_('ok', 'ส่งรายงานเดือนนี้ล่าสุดเมื่อ ' + fmtTime_(st.at));
+    else if (st && st.state === 'running') setReportStatus_('loading', 'มีคนกำลังส่งรายงานอยู่ กรุณารอสักครู่');
+  } catch (e) {}
 }
 
 // เปิดหน้ารายละเอียด (ดูอย่างเดียว) ของแถวที่แตะเข้ามา — rowIndex มาจาก data-rowindex ของการ์ดที่แตะ
